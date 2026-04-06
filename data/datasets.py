@@ -1,3 +1,4 @@
+import itertools
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
@@ -106,7 +107,23 @@ class BaseDataset(Dataset):
 
 class VQADataset(BaseDataset):  # Visual Question Answering Dataset
     def iter_for_worker(self):  # with iterable datasets, each worker gets different shards
-        for data in self.dataset:
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is None:
+            worker_dataset = self.dataset
+        elif hasattr(self.dataset, "shard"):
+            worker_dataset = self.dataset.shard(
+                num_shards=worker_info.num_workers,
+                index=worker_info.id,
+            )
+        else:
+            worker_dataset = itertools.islice(
+                self.dataset,
+                worker_info.id,
+                None,
+                worker_info.num_workers,
+            )
+
+        for data in worker_dataset:
             yield self._process_data(data)
 
     def __getitem__(self, idx):
