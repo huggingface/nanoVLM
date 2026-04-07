@@ -3,6 +3,95 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
+def _to_boolean_attention_mask(
+    attention_mask: torch.Tensor | None,
+    T_curr: int,
+    T_kv: int,
+    document_ids: torch.Tensor | None = None,
+    causal: bool = False,
+) -> torch.Tensor | None:
+    """Convert supported mask layouts to a boolean mask for attention."""
+    device = None
+    if attention_mask is not None:
+        device = attention_mask.device
+    elif document_ids is not None:
+        device = document_ids.device
+
+    if attention_mask is None:
+        if document_ids is None and not causal:
+            return None
+        batch_size = document_ids.size(0) if document_ids is not None else 1
+        allowed = torch.ones((batch_size, 1, T_curr, T_kv), dtype=torch.bool, device=device)
+    elif attention_mask.dim() == 2:
+        allowed = attention_mask[:, :T_kv].to(torch.bool).unsqueeze(1).unsqueeze(2)
+    elif attention_mask.dim() == 3:
+        allowed = attention_mask[:, :T_curr, :T_kv].to(torch.bool).unsqueeze(1)
+    elif attention_mask.dim() == 4:
+        allowed = attention_mask[:, :, :T_curr, :T_kv].to(torch.bool)
+    else:
+        raise ValueError(
+            "attention_mask must have shape [B, T], [B, T_q, T_k], or [B, H/T, T_q, T_k]"
+        )
+
+    if document_ids is not None:
+        q_document_ids = document_ids[:, :T_curr]
+        k_document_ids = document_ids[:, :T_kv]
+        same_document = q_document_ids.unsqueeze(-1) == k_document_ids.unsqueeze(-2)
+        allowed = allowed & same_document.unsqueeze(1)
+
+    if causal:
+        query_positions = torch.arange(T_kv - T_curr, T_kv, device=device)
+        key_positions = torch.arange(T_kv, device=device)
+        causal_mask = key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
+        allowed = allowed & causal_mask.view(1, 1, T_curr, T_kv)
+
+    return allowed
+
+
+def _needs_explicit_attention_mask(
+    attention_mask: torch.Tensor | None,
+    T_kv: int,
+    document_ids: torch.Tensor | None = None,
+) -> bool:
+    """Return True when attention needs more than the built-in causal mask."""
+    if document_ids is not None:
+        return True
+    if attention_mask is None:
+        return False
+    if attention_mask.dim() != 2:
+        return True
+    return not torch.all(attention_mask[:, :T_kv].to(torch.bool)).item()
+
+
+def _to_additive_attention_mask(
+    attention_mask: torch.Tensor | None,
+    q: torch.Tensor,
+    T_curr: int,
+    T_kv: int,
+    document_ids: torch.Tensor | None = None,
+    causal: bool = False,
+) -> torch.Tensor | None:
+    """Convert supported mask layouts to an additive mask for attention."""
+    min_value = torch.finfo(q.dtype).min
+    allowed = _to_boolean_attention_mask(
+        attention_mask,
+        T_curr,
+        T_kv,
+        document_ids=document_ids,
+        causal=causal,
+    )
+    if allowed is None:
+        return None
+
+    additive_attn_mask = torch.zeros(
+        allowed.shape,
+        dtype=q.dtype,
+        device=q.device,
+    )
+    additive_attn_mask = additive_attn_mask.masked_fill(~allowed, min_value)
+    return additive_attn_mask
+
 # https://github.com/huggingface/transformers/blob/main/src/transformers/models/llama/modeling_llama.py#L69
 class RMSNorm(nn.Module):
     """
@@ -204,7 +293,15 @@ class LanguageModelGroupedQueryAttention(nn.Module):
         if not self.sdpa:
             print("Warning: scaled dot product attention not available, using standard attention in LM.")
 
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, attention_mask=None, block_kv_cache=None) -> tuple[torch.Tensor, dict]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask=None,
+        block_kv_cache=None,
+        document_ids: torch.Tensor=None,
+    ) -> tuple[torch.Tensor, dict]:
         """
         Forward pass for grouped query attention.
 
@@ -259,31 +356,49 @@ class LanguageModelGroupedQueryAttention(nn.Module):
 
         # Prepare attention mask for SDPA or manual path
         # attention_mask is (B, T_kv_total_length), 1 for attend, 0 for pad
-        additive_attn_mask = None
-        if attention_mask is not None:
-            # The current `attention_mask` parameter is assumed to be `[B, total_sequence_length_kv]`
-            # Let's make it `[B, 1, 1, T_kv]` for SDPA.
-            mask_for_keys = attention_mask[:, :T_kv] # Ensure mask matches key length [B, T_kv]
-            additive_attn_mask = (1.0 - mask_for_keys.unsqueeze(1).unsqueeze(2).float()) * torch.finfo(q.dtype).min
-            # This additive_attn_mask shape is [B, 1, 1, T_kv]
+        needs_explicit_mask = _needs_explicit_attention_mask(
+            attention_mask,
+            T_kv,
+            document_ids=document_ids,
+        )
 
         if self.sdpa and x.device.type != 'mps':
-            # During decode, no additional masking needed as [1, T_kv] is naturally causal
+            # SDPA cannot combine attn_mask with is_causal, so fold causal masking in when needed.
             is_causal = (T_curr == T_kv and T_curr > 1)
+            bool_attn_mask = None
+            if needs_explicit_mask:
+                bool_attn_mask = _to_boolean_attention_mask(
+                    attention_mask,
+                    T_curr,
+                    T_kv,
+                    document_ids=document_ids,
+                    causal=is_causal,
+                )
+                is_causal = False
             y = torch.nn.functional.scaled_dot_product_attention(
                 q, k_exp, v_exp,
-                attn_mask=additive_attn_mask, 
+                attn_mask=bool_attn_mask,
                 dropout_p=self.dropout if self.training else 0.0,
                 is_causal=is_causal
             )
         else:
+            additive_attn_mask = None
+            if needs_explicit_mask:
+                additive_attn_mask = _to_additive_attention_mask(
+                    attention_mask,
+                    q,
+                    T_curr,
+                    T_kv,
+                    document_ids=document_ids,
+                    causal=(T_curr == T_kv and T_curr > 1),
+                )
             # Manual attention implementation
             attn = torch.matmul(q, k_exp.transpose(2, 3)) / math.sqrt(self.head_dim) # (B, n_heads, T_curr, T_kv)
-            # During decode: no additional masking needed as [1, T_kv] is naturally causal
-            if T_curr == T_kv and T_curr > 1:
-                causal_mask_val = torch.tril(torch.ones(T_curr, T_curr, device=x.device, dtype=torch.bool)).view(1, 1, T_curr, T_curr)
+            if additive_attn_mask is None and T_curr == T_kv and T_curr > 1:
+                causal_mask_val = torch.tril(
+                    torch.ones(T_curr, T_curr, device=x.device, dtype=torch.bool)
+                ).view(1, 1, T_curr, T_curr)
                 attn = attn.masked_fill(~causal_mask_val, float('-inf'))
-
             if additive_attn_mask is not None: # Additive padding mask
                 # additive_attn_mask is [B,1,1,T_kv], needs to be broadcast to [B, n_heads, T_curr, T_kv]
                 attn = attn + additive_attn_mask 
@@ -356,7 +471,15 @@ class LanguageModelBlock(nn.Module):
         self.norm1 = RMSNorm(cfg) # Input Norm
         self.norm2 = RMSNorm(cfg) # Post Attention Norm
     
-    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, attention_mask: torch.Tensor=None, block_kv_cache: dict=None):
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: torch.Tensor=None,
+        block_kv_cache: dict=None,
+        document_ids: torch.Tensor=None,
+    ):
         """
         Forward pass of the Transformer block.
 
@@ -376,7 +499,14 @@ class LanguageModelBlock(nn.Module):
         """
         res = x
         x = self.norm1(x)
-        x, block_kv_cache = self.attn(x, cos, sin, attention_mask, block_kv_cache)
+        x, block_kv_cache = self.attn(
+            x,
+            cos,
+            sin,
+            attention_mask,
+            block_kv_cache,
+            document_ids=document_ids,
+        )
         x = res + x
 
         res = x
@@ -416,7 +546,15 @@ class LanguageModel(nn.Module):
         elif isinstance(module, RMSNorm):
             module.weight.data.fill_(1.0)
 
-    def forward(self, x: torch.Tensor, attention_mask: torch.Tensor=None, kv_cache: list[dict]=None, start_pos: int=0):
+    def forward(
+        self,
+        x: torch.Tensor,
+        attention_mask: torch.Tensor=None,
+        kv_cache: list[dict]=None,
+        start_pos: int=0,
+        position_ids: torch.Tensor=None,
+        document_ids: torch.Tensor=None,
+    ):
         """
         Performs a forward pass through the language model.
 
@@ -460,8 +598,24 @@ class LanguageModel(nn.Module):
         # T_curr is the length of the current input sequence
         B, T_curr, _ = x.size()
         
-        # Create position_ids for the current sequence based on start_pos
-        current_position_ids = torch.arange(start_pos, start_pos + T_curr, device=x.device).unsqueeze(0).expand(B, -1)
+        if position_ids is None:
+            current_position_ids = (
+                torch.arange(start_pos, start_pos + T_curr, device=x.device)
+                .unsqueeze(0)
+                .expand(B, -1)
+            )
+        else:
+            current_position_ids = position_ids.to(device=x.device)
+            if current_position_ids.shape != (B, T_curr):
+                raise ValueError(
+                    f"position_ids must have shape {(B, T_curr)}, got {tuple(current_position_ids.shape)}"
+                )
+        if document_ids is not None:
+            document_ids = document_ids.to(device=x.device)
+            if document_ids.shape[0] != B or document_ids.shape[1] < T_curr:
+                raise ValueError(
+                    f"document_ids must have shape [B, T] with T >= {T_curr}, got {tuple(document_ids.shape)}"
+                )
         cos, sin = self.rotary_embd(current_position_ids) # Get rotary position embeddings for current tokens
 
         # Initialize new KV cache if none provided
@@ -469,7 +623,14 @@ class LanguageModel(nn.Module):
             kv_cache = [None] * len(self.blocks)
 
         for i, block in enumerate(self.blocks):
-            x, kv_cache[i] = block(x, cos, sin, attention_mask, kv_cache[i])
+            x, kv_cache[i] = block(
+                x,
+                cos,
+                sin,
+                attention_mask,
+                kv_cache[i],
+                document_ids=document_ids,
+            )
 
         x = self.norm(x)
 

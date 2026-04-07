@@ -131,11 +131,20 @@ def measure_vram(args, vlm_cfg, train_cfg_defaults):
                 input_ids = batch["input_ids"].to(device)
                 labels = batch["labels"].to(device)
                 attention_mask = batch["attention_mask"].to(device)
+                position_ids = batch["position_ids"].to(device) if "position_ids" in batch else None
+                document_ids = batch["document_ids"].to(device) if "document_ids" in batch else None
 
                 optimizer.zero_grad(set_to_none=True)
 
                 with torch.autocast(device_type='cuda', dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16): # Doing autocast to stay close the train.py script
-                    _, loss = model(input_ids, images, attention_mask=attention_mask, targets=labels)
+                    _, loss = model(
+                        input_ids,
+                        images,
+                        attention_mask=attention_mask,
+                        targets=labels,
+                        position_ids=position_ids,
+                        document_ids=document_ids,
+                    )
 
                 if loss is not None:
                     loss.backward()
