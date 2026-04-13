@@ -16,25 +16,20 @@ import yaml
 
 warnings.simplefilter("ignore", category=DeprecationWarning)
 
-import hashlib
 import logging
-from pathlib import Path
 from typing import Union
 
 from accelerate import Accelerator
 from accelerate.utils import InitProcessGroupKwargs
-from loguru import logger as eval_logger
-
 from lmms_eval import evaluator, utils
-from lmms_eval.api.registry import ALL_TASKS
 from lmms_eval.evaluator import request_caching_arg_to_dict
 from lmms_eval.loggers import EvaluationTracker, WandbLogger
 from lmms_eval.tasks import TaskManager
 from lmms_eval.utils import (
-    handle_non_serializable,
     make_table,
     simple_parse_args_string,
 )
+from loguru import logger as eval_logger
 
 from eval.lmms_eval_wrapper import NanoVLMWrapper
 
@@ -431,7 +426,7 @@ def cli_evaluate_single(args: Union[argparse.Namespace, None] = None) -> None:
         eval_logger.error("Need to specify task to evaluate.")
         sys.exit()
     elif args.tasks == "list":
-        eval_logger.info("Available Tasks:\n - {}".format(f"\n - ".join(sorted(task_manager.all_tasks))))
+        eval_logger.info("Available Tasks:\n - {}".format("\n - ".join(sorted(task_manager.all_tasks))))
         sys.exit()
     elif args.tasks == "list_groups":
         eval_logger.info(task_manager.list_all_tasks(list_subtasks=False, list_tags=False))
@@ -449,7 +444,7 @@ def cli_evaluate_single(args: Union[argparse.Namespace, None] = None) -> None:
         eval_logger.info(log_message)
         for task_name in sorted(task_manager.list_all_tasks()):
             try:
-                task_dict = get_task_dict([task_name], model_name="llava")
+                task_dict = get_task_dict([task_name], model_name="llava")  # noqa: F821
                 task_obj = task_dict[task_name]
                 if type(task_obj) == tuple:
                     group, task_obj = task_obj

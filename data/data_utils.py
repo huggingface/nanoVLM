@@ -1,6 +1,8 @@
+from collections.abc import Iterator
+
 import torch
 import torch.distributed as dist
-from collections.abc import Iterator
+
 
 def _is_batch_valid(batch):
     """
